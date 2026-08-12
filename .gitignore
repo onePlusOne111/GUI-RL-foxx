@@ -1,0 +1,45 @@
+# Model checkpoints and training outputs
+src/open-r1-multimodal/output/
+output/
+outputs/
+checkpoints/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+
+# Datasets (images / parquet shards are too large for GitHub)
+data/raw/
+data/GUI-R1-3K-Train/
+*.parquet
+*.arrow
+
+# Logs
+logs/
+wandb/
+runs/
+*.log
+debug_log_*.txt
+nohup.out
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Environments
+.venv/
+venv/
+env/
+.env
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
