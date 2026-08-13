@@ -225,6 +225,46 @@ class LazySupervisedDataset(Dataset):
 
         example = self.list_data_dict[i]
         image_root = self.script_args.image_root
+
+        # --- New format: MolmoPoint-GUISyn gemma4 point data ---
+        # Each sample has `messages` (system/user/assistant), `images` (rel path),
+        # and `target_coordinate` [x, y] (0-1000). No `problem`/`solution`/`rate` fields.
+        if "messages" in example and "target_coordinate" in example:
+            image_rel = example["images"][0]
+            image_path = os.path.join(image_root, image_rel)
+            while not os.path.exists(image_path):
+                print(f"Warning: Image {image_path} not found, randomly selecting another image")
+                new_index = random.randint(0, len(self.list_data_dict) - 1)
+                example = self.list_data_dict[new_index]
+                image_rel = example["images"][0]
+                image_path = os.path.join(image_root, image_rel)
+            image = Image.open(image_path).convert("RGB")
+
+            sys_content = ""
+            usr_text = ""
+            for m in example["messages"]:
+                if m.get("role") == "system":
+                    sys_content = m.get("content", "")
+                elif m.get("role") == "user":
+                    usr_text = m.get("content", "")
+            # Drop the leading <image> placeholder; the image is provided as a content block.
+            usr_text = usr_text.replace("<image>", "", 1).strip()
+
+            prompt = [
+                {"role": "system", "content": sys_content},
+                {"role": "user", "content": [
+                    {"type": "image"},
+                    {"type": "text", "text": usr_text},
+                ]},
+            ]
+            return {
+                "image": image,
+                "image_path": image_path,
+                "solution": example["target_bbox"],
+                "rate": 1.0,
+                "prompt": prompt,
+            }
+
         if 'image' in example:
             image_path = os.path.join(image_root, example['image'])
             while not os.path.exists(image_path):
@@ -342,10 +382,91 @@ def box_reward(completions, solution, **kwargs):
     return rewards
 
 
+# ----------------------- Gemma4 point-grounding rewards -----------------------
+# Target output format (must match the eval STRICT_RE byte-for-byte):
+#   <answer>do(name="Tap", arguments = {"coordinate":[X,Y]})</answer>
+# with X,Y integers in [0, 1000] (0-1000 normalized grid, top-left origin).
+# GT is a bbox `target_bbox = [x1, y1, x2, y2]` (0-1000); the reward is SE-GUI's
+# point-vs-box logic: inside-box binary + quadratic decay to the box center.
+_ANSWER_FORMAT_RE = re.compile(
+    r'<answer>do\(name="Tap", arguments = \{"coordinate":\['
+    r'(0|[1-9][0-9]{0,2}|1000),(0|[1-9][0-9]{0,2}|1000)'
+    r'\]\}\)</answer>'
+)
+# Looser parser used to extract the predicted coordinate even when the surrounding
+# format is imperfect (e.g. trailing text / a thinking-channel prefix), so the
+# dense point reward still provides a learning signal.
+_COORD_RE = re.compile(r'"coordinate"\s*:\s*\[\s*([0-9]+)\s*,\s*([0-9]+)\s*\]')
+# Fixed scale (in [0,1] image space; 0.05 = 50px on the 0-1000 grid) for the point
+# reward's quadratic decay to the box center. Replaces SE-GUI's flat corner-distance
+# normalization (~1.13), which left reward_std ~1e-4 and gave GRPO no signal.
+_POINT_DECAY_SCALE = 0.05
+
+
+def format_reward(completions, **kwargs):
+    """0.1 if the completion matches the strict eval format, else 0.0."""
+    contents = [completion[0]["content"] for completion in completions]
+    rewards = []
+    for content in contents:
+        match = _ANSWER_FORMAT_RE.fullmatch(content.strip())
+        rewards.append(0.1 if match is not None else 0.0)
+    return rewards
+
+
+def point_reward(completions, solution, **kwargs):
+    """SE-GUI point-vs-box reward, adapted to the <answer>/0-1000 format, scaled to [0, 0.9].
+
+    `solution` is the GT bbox `target_bbox = [x1, y1, x2, y2]` in 0-1000 space.
+    Math (ported from SE-GUI qwen_module.point_reward, in normalized [0,1] space):
+        base      = 1.0 if predicted point is inside the GT box else 0.0
+        decay     = 1 - (d/max_corner_d)^2   if d <= 1 else 0
+                    (d = distance pred->box-center; max_corner_d = farthest image corner from center)
+        raw       = base + decay            # SE-GUI native, range [0, 2]
+        reward    = 0.45 * raw              # scaled so point maxes at 0.9 (coeff 0.9 / 2)
+    Format coefficient is 0.1 (see format_reward); total reward maxes at 1.0.
+    """
+    contents = [completion[0]["content"] for completion in completions]
+    rewards = []
+    current_time = datetime.now().strftime("%d-%H-%M-%S-%f")
+    for content, sol in zip(contents, solution):
+        reward = 0.0
+        try:
+            x1, y1, x2, y2 = (float(v) for v in sol[:4])
+            m = _COORD_RE.search(content)
+            if m is not None:
+                # normalize everything to [0,1] image space
+                nx, ny = float(m.group(1)) / 1000.0, float(m.group(2)) / 1000.0
+                bx1, by1, bx2, by2 = x1 / 1000.0, y1 / 1000.0, x2 / 1000.0, y2 / 1000.0
+                # SE-GUI base: inside-box binary
+                base = 1.0 if (bx1 <= nx <= bx2 and by1 <= ny <= by2) else 0.0
+                # SE-GUI decay: quadratic falloff to the box center. Sharpened with a
+                # fixed 50px scale (see _POINT_DECAY_SCALE) instead of the flat
+                # corner-distance normalization, so small prediction errors actually
+                # move the reward and GRPO gets a usable signal.
+                ncx, ncy = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
+                d = math.hypot(nx - ncx, ny - ncy)  # distance to box center in [0,1]
+                decay = max(0.0, 1.0 - (d / _POINT_DECAY_SCALE) ** 2)
+                reward = 0.45 * (base + decay)
+        except Exception:
+            pass
+
+        rewards.append(reward)
+        if os.getenv("DEBUG_MODE") == "true":
+            log_path = os.getenv("LOG_PATH")
+            if log_path:
+                with open(log_path.replace('.txt', '_point.txt'), "a", encoding='utf-8') as f:
+                    f.write(f"------------- {current_time} point reward: {reward} -------------\n")
+                    f.write(f"Content: {content}\n")
+                    f.write(f"GT bbox: {sol}\n")
+    return rewards
+
+
 reward_funcs_registry = {
     "hit": hit_reward,
     'iou': iou_reward,
-    'box': box_reward
+    'box': box_reward,
+    "format": format_reward,
+    "point": point_reward,
 }
 
 def main(script_args, training_args, model_args):

@@ -389,10 +389,9 @@ class Qwen2VLGRPOTrainer(Trainer):
             return features
 
         # Training arguments
+        # Respect the CLI value (left-truncate to the last `max_prompt_length` tokens).
+        # Previously hard-coded to None; re-enabled so --max_prompt_length is honored.
         self.max_prompt_length = args.max_prompt_length
-        self.max_prompt_length = None
-        if args.max_prompt_length is not None:
-            warnings.warn("Setting max_prompt_length is currently not supported, it has been set to None")
 
         self.max_completion_length = args.max_completion_length  # = |o_i| in the GRPO paper
         self.num_generations = args.num_generations  # = G in the GRPO paper
@@ -552,6 +551,49 @@ class Qwen2VLGRPOTrainer(Trainer):
         # Simple pass-through, just like original
         return inputs
 
+    def _log_trajectories(self, prompts, completions, inputs, rewards_per_func):
+        """Persist every generated trajectory with its per-function rewards.
+
+        Each rank writes its own file (`trajectories_rank{R}.jsonl`) under `output_dir`
+        so all completions across processes are captured without cross-rank text gather.
+        Called with the *local* (pre-gather) rewards_per_func, which is aligned 1:1 with
+        `completions`/`inputs` (see how the custom reward functions consume them).
+        """
+        import json as _json
+        out_dir = self.args.output_dir
+        os.makedirs(out_dir, exist_ok=True)
+        path = os.path.join(out_dir, f"trajectories_rank{self.accelerator.process_index}.jsonl")
+        func_names = [
+            getattr(f, "__name__", f"func{i}") for i, f in enumerate(self.reward_funcs)
+        ]
+        step = self.state.global_step
+        rank = self.accelerator.process_index
+        with open(path, "a", encoding="utf-8") as f:
+            for i, completion in enumerate(completions):
+                ex = inputs[i] if i < len(inputs) else {}
+                if isinstance(completion, list) and completion:
+                    comp_text = completion[0].get("content", "") if isinstance(completion[0], dict) else str(completion[0])
+                else:
+                    comp_text = str(completion)
+                try:
+                    prompt_text = _json.dumps(prompts[i], ensure_ascii=False)
+                except Exception:
+                    prompt_text = str(prompts[i]) if i < len(prompts) else ""
+                rec = {
+                    "step": step,
+                    "rank": rank,
+                    "image_path": ex.get("image_path", ""),
+                    "gt": ex.get("solution", None),
+                    "prompt": prompt_text,
+                    "completion": comp_text,
+                    "rewards": {
+                        func_names[j]: float(rewards_per_func[i, j].item())
+                        for j in range(len(func_names))
+                    },
+                    "reward_total": float(rewards_per_func[i].sum().item()),
+                }
+                f.write(_json.dumps(rec, ensure_ascii=False) + "\n")
+
     def _generate_and_score_completions(self, inputs: dict[str, Union[torch.Tensor, Any]], model) -> dict[str, Union[torch.Tensor, Any]]:
         device = self.accelerator.device
         prompts = [x["prompt"] for x in inputs]
@@ -683,6 +725,9 @@ class Qwen2VLGRPOTrainer(Trainer):
                         reward_kwargs[key].extend([example[key]] * self.num_generations)
                 output_reward_func = reward_func(prompts=prompts, completions=completions, **reward_kwargs)
                 rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
+
+        # Persist every trajectory with its per-function rewards (local, pre-gather).
+        self._log_trajectories(prompts, completions, inputs, rewards_per_func)
 
         # Gather rewards across processes
         rewards_per_func = self.accelerator.gather(rewards_per_func)
