@@ -50,7 +50,7 @@ _deps = [
     "einops>=0.8.0",
     "flake8>=6.0.0",
     "hf_transfer>=0.1.4",
-    "huggingface-hub[cli]>=0.19.2,<1.0",
+    "huggingface-hub[cli]>=1.5.0,<2.0",
     "isort>=5.12.0",
     "liger_kernel>=0.5.10",
     # "lighteval @ git+https://github.com/huggingface/lighteval.git@4f381b352c0e467b5870a97d41cb66b487a2c503#egg=lighteval[math]",
@@ -61,11 +61,12 @@ _deps = [
     "safetensors>=0.3.3",
     "sentencepiece>=0.1.99",
     "torch>=2.5.1",
-    # Qwen3-VL (`model_type: qwen3_vl`) requires transformers>=4.57
-    "transformers==4.57.1",
-    "trl==0.23.0",
+    # Gemma 4 (`model_type: gemma4_unified`) requires transformers>=5.10
+    "transformers==5.13.0",
+    "trl==0.29.1",
     "vllm==0.6.6.post1",
-    "wandb>=0.19.1",
+    # wandb<0.20 cannot import its own protobuf stubs against protobuf>=6
+    "wandb>=0.20.0",
     "pillow",
 ]
 

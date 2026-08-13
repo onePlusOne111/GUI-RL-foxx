@@ -1,12 +1,13 @@
 #!/bin/bash
-# GRPO training of Qwen3-VL-8B-Instruct on the open-source GUI-R1-3K grounding data.
+# GRPO training of gemma-4-12B-it on the open-source GUI-R1-3K grounding data.
+# Set MODEL_PATH to train a different checkpoint (e.g. /nfs/model/Qwen3-VL-8B-Instruct).
 set -euo pipefail
 
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-MODEL_PATH="${MODEL_PATH:-/nfs/model/Qwen3-VL-8B-Instruct}"
-RUN_NAME="${RUN_NAME:-GUI-G1-Qwen3VL-8B}"
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-4,5,6,7}"
+MODEL_PATH="${MODEL_PATH:-/nfs/model/gemma-4-12B-it}"
+RUN_NAME="${RUN_NAME:-GUI-G1-Gemma4-12B}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-1,2,3,4,5,6}"
 NPROC="$(awk -F',' '{print NF}' <<< "$CUDA_VISIBLE_DEVICES")"
 
 export CUDA_HOME="${CUDA_HOME:-${CONDA_PREFIX:-/usr}}"
@@ -32,7 +33,7 @@ torchrun --nproc_per_node="$NPROC" \
     --gradient_accumulation_steps 2 \
     --logging_steps 1 \
     --bf16 \
-    --torch_dtype bfloat16 \
+    --dtype bfloat16 \
     --data_seed 42 \
     --report_to tensorboard \
     --gradient_checkpointing true \

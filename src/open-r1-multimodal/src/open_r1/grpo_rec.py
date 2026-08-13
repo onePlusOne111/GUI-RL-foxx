@@ -42,60 +42,6 @@ import json
 import random
 import math
 
-# ----------------------- Fix the flash attention bug in the current version of transformers -----------------------
-# The patch below only applies to transformers<4.52, where `Qwen2_5_VLVisionFlashAttention2` still
-# exists as a separate class. Newer versions (required by Qwen3-VL) use the unified attention
-# interface and already cast cos/sin to float, so the patch is skipped.
-try:
-    from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
-        Qwen2_5_VLVisionFlashAttention2,
-        apply_rotary_pos_emb_flashatt,
-        flash_attn_varlen_func,
-    )
-except ImportError:
-    Qwen2_5_VLVisionFlashAttention2 = None
-
-import torch
-from typing import Tuple
-def custom_forward(
-        self,
-        hidden_states: torch.Tensor,
-        cu_seqlens: torch.Tensor,
-        rotary_pos_emb: Optional[torch.Tensor] = None,
-        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-    ) -> torch.Tensor:
-        seq_length = hidden_states.shape[0]
-        q, k, v = self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
-        # print(111, 222, 333, 444, 555, 666, 777, 888, 999)
-        if position_embeddings is None:
-            logger.warning_once(
-                "The attention layers in this model are transitioning from computing the RoPE embeddings internally "
-                "through `rotary_pos_emb` (2D tensor of RoPE theta values), to using externally computed "
-                "`position_embeddings` (Tuple of tensors, containing cos and sin). In v4.54 `rotary_pos_emb` will be "
-                "removed and `position_embeddings` will be mandatory."
-            )
-            emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
-            cos = emb.cos().float()
-            sin = emb.sin().float()
-        else:
-            cos, sin = position_embeddings
-            # Add this
-            cos = cos.to(torch.float)
-            sin = sin.to(torch.float)
-        q, k = apply_rotary_pos_emb_flashatt(q.unsqueeze(0), k.unsqueeze(0), cos, sin)
-        q = q.squeeze(0)
-        k = k.squeeze(0)
-
-        max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max().item()
-        attn_output = flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen).reshape(
-            seq_length, -1
-        )
-        attn_output = self.proj(attn_output)
-        return attn_output
-
-if Qwen2_5_VLVisionFlashAttention2 is not None:
-    Qwen2_5_VLVisionFlashAttention2.forward = custom_forward
-
 def parse_json(json_output):
     # Parsing out the markdown fencing
     lines = json_output.splitlines()
@@ -107,19 +53,68 @@ def parse_json(json_output):
     return json_output
 
 
-# Qwen3-VL reports `bbox_2d` on a normalized 0-1000 grid, while the ground truth is stored in
-# original image pixels. Set to None for models that already predict pixel coordinates.
-NORMALIZED_COORD_RANGE = 1000.0
+@dataclass(frozen=True)
+class BoxFormat:
+    """How a model family asks for and reports grounding boxes.
+
+    Ground truth is always stored as pixel `[x1, y1, x2, y2]`, so completions have to be
+    translated into that convention before any reward is computed.
+    """
+
+    question_template: str
+    json_keys: tuple           # candidate JSON keys holding the box, in priority order
+    axis_order: str            # "xyxy" or "yxyx"
+    coord_range: Optional[float]  # normalization grid, or None when already in pixels
+
+
+QWEN_BOX_FORMAT = BoxFormat(
+    question_template="Grounding instruction is: {}. Report the bbox coordinates in JSON format.",
+    json_keys=("bbox_2d",),
+    axis_order="xyxy",
+    coord_range=1000.0,
+)
+
+# Gemma 4 follows the PaliGemma/Gemma convention: `box_2d` as [ymin, xmin, ymax, xmax] on a
+# 0-1000 grid. Without naming the key explicitly the model answers with a `point` instead.
+GEMMA_BOX_FORMAT = BoxFormat(
+    question_template=(
+        "Grounding instruction is: {}. Report the bounding box coordinates in JSON format "
+        'as a list of objects with a "box_2d" key.'
+    ),
+    json_keys=("box_2d", "bbox_2d"),
+    axis_order="yxyx",
+    coord_range=1000.0,
+)
+
+BOX_FORMAT = QWEN_BOX_FORMAT  # overwritten in `main` to match the checkpoint being trained
+
+
+def select_box_format(model_name_or_path: str) -> BoxFormat:
+    if "gemma" in model_name_or_path.lower():
+        return GEMMA_BOX_FORMAT
+    return QWEN_BOX_FORMAT
 
 
 def extract_bbox(content, image):
-    """Parse `bbox_2d` from a completion and express it in `image` pixel coordinates."""
-    bbox = ast.literal_eval(parse_json(content))[0]['bbox_2d']
-    if NORMALIZED_COORD_RANGE is None:
-        return [float(v) for v in bbox]
-    scale_w = image.width / NORMALIZED_COORD_RANGE
-    scale_h = image.height / NORMALIZED_COORD_RANGE
-    return [bbox[0] * scale_w, bbox[1] * scale_h, bbox[2] * scale_w, bbox[3] * scale_h]
+    """Parse a predicted box from a completion and express it in `image` pixel coordinates."""
+    prediction = ast.literal_eval(parse_json(content))
+    if isinstance(prediction, dict):
+        prediction = [prediction]
+    entry = prediction[0]
+    for key in BOX_FORMAT.json_keys:
+        if key in entry:
+            box = [float(v) for v in entry[key]]
+            break
+    else:
+        raise KeyError(f"No box key among {BOX_FORMAT.json_keys} in {entry}")
+
+    if BOX_FORMAT.axis_order == "yxyx":
+        box = [box[1], box[0], box[3], box[2]]
+    if BOX_FORMAT.coord_range is None:
+        return box
+    scale_w = image.width / BOX_FORMAT.coord_range
+    scale_h = image.height / BOX_FORMAT.coord_range
+    return [box[0] * scale_w, box[1] * scale_h, box[2] * scale_w, box[3] * scale_h]
 
 
 
@@ -215,7 +210,6 @@ class LazySupervisedDataset(Dataset):
                     {"role": "user", "content": example["problem"]},
                 ],
             }
-        QUESTION_TEMPLATE = "Grounding instruction is: {}. Report the bbox coordinates in JSON format."
         def make_conversation_image(example):
             return {
                 "prompt": [
@@ -223,7 +217,7 @@ class LazySupervisedDataset(Dataset):
                         "role": "user",
                         "content": [
                             {"type": "image"},
-                            {"type": "text", "text": QUESTION_TEMPLATE.format(example["problem"])},
+                            {"type": "text", "text": BOX_FORMAT.question_template.format(example["problem"])},
                         ],
                     },
                 ],
@@ -355,6 +349,10 @@ reward_funcs_registry = {
 }
 
 def main(script_args, training_args, model_args):
+    global BOX_FORMAT
+    BOX_FORMAT = select_box_format(model_args.model_name_or_path)
+    print("box format:", BOX_FORMAT)
+
     reward_funcs = [reward_funcs_registry[func] for func in script_args.reward_funcs]
     print("reward_funcs:", reward_funcs)
 
@@ -374,7 +372,7 @@ def main(script_args, training_args, model_args):
         attn_implementation=model_args.attn_implementation,
         max_pixels=script_args.max_pixels,
         min_pixels=script_args.min_pixels,
-        torch_dtype=model_args.torch_dtype,
+        dtype=model_args.dtype,
     )
 
     # Train and push the model to the Hub

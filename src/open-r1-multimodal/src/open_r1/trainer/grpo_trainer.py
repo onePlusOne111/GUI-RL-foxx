@@ -65,6 +65,14 @@ if is_wandb_available():
 # rewards. When it's a string, it's a model ID, so it's loaded as a pretrained model.
 RewardFunc = Union[str, PreTrainedModel, Callable[[list, list], list[float]]]
 
+# Processor outputs that are consumed by `generate`/`forward` but must not be forwarded as
+# extra multimodal kwargs, since the trainer manages them explicitly.
+TOKEN_INPUT_KEYS = ("input_ids", "attention_mask")
+
+# Processor outputs aligned one-to-one with the token sequence. They describe the prompt only,
+# so they have to be extended once completions are appended (completions are always text).
+SEQUENCE_ALIGNED_KEYS = ("token_type_ids", "mm_token_type_ids")
+
 
 def get_model_class(model_id: str):
     """Resolve the loading class for `model_id`.
@@ -237,7 +245,7 @@ class Qwen2VLGRPOTrainer(Trainer):
         max_pixels: Optional[int] = 12845056,
         min_pixels: Optional[int] = 3136,
         attn_implementation: str = "flash_attention_2",
-        torch_dtype: str = "bfloat16",
+        dtype: str = "bfloat16",
     ):
         # Args
         if args is None:
@@ -249,20 +257,20 @@ class Qwen2VLGRPOTrainer(Trainer):
         # Trained model
         model_init_kwargs = args.model_init_kwargs or {}
         model_init_kwargs["attn_implementation"] = attn_implementation
-        if model_init_kwargs.get("torch_dtype") is None:
-            model_init_kwargs["torch_dtype"] = torch_dtype
+        if model_init_kwargs.get("dtype") is None:
+            model_init_kwargs["dtype"] = dtype
         if isinstance(model, str):
             model_id = model
-            torch_dtype = model_init_kwargs.get("torch_dtype")
-            if isinstance(torch_dtype, torch.dtype) or torch_dtype == "auto" or torch_dtype is None:
-                pass  # torch_dtype is already a torch.dtype or "auto" or None
-            elif isinstance(torch_dtype, str):  # it's a str, but not "auto"
-                torch_dtype = getattr(torch, torch_dtype)
-                model_init_kwargs["torch_dtype"] = torch_dtype
+            dtype = model_init_kwargs.get("dtype")
+            if isinstance(dtype, torch.dtype) or dtype == "auto" or dtype is None:
+                pass  # dtype is already a torch.dtype or "auto" or None
+            elif isinstance(dtype, str):  # it's a str, but not "auto"
+                dtype = getattr(torch, dtype)
+                model_init_kwargs["dtype"] = dtype
             else:
                 raise ValueError(
-                    "Invalid `torch_dtype` passed to `GRPOConfig`. Expected either 'auto' or a string representing "
-                    f"a `torch.dtype` (e.g., 'float32'), but got {torch_dtype}."
+                    "Invalid `dtype` passed to `GRPOConfig`. Expected either 'auto' or a string representing "
+                    f"a `torch.dtype` (e.g., 'float32'), but got {dtype}."
                 )
             # Disable caching if gradient checkpointing is enabled (not supported)
             if args.gradient_checkpointing:
@@ -334,8 +342,10 @@ class Qwen2VLGRPOTrainer(Trainer):
                 processing_class.pad_token_id = pad_token_id
                 processing_class.eos_token_id = processing_class.tokenizer.eos_token_id
                 image_processor = getattr(processing_class, "image_processor", None)
-                if image_processor is not None and hasattr(image_processor, "size"):
-                    # Newer Qwen-VL image processors drive the resize from `size`, not from min/max_pixels
+                if isinstance(getattr(image_processor, "size", None), dict):
+                    # Newer Qwen-VL image processors drive the resize from `size`, not from min/max_pixels.
+                    # Processors that encode an image into a fixed number of soft tokens (e.g. Gemma 4)
+                    # have no `size` dict and must be left alone.
                     image_processor.min_pixels = min_pixels
                     image_processor.max_pixels = max_pixels
                     image_processor.size = {"shortest_edge": min_pixels, "longest_edge": max_pixels}
@@ -386,11 +396,20 @@ class Qwen2VLGRPOTrainer(Trainer):
 
         self.max_completion_length = args.max_completion_length  # = |o_i| in the GRPO paper
         self.num_generations = args.num_generations  # = G in the GRPO paper
+
+        # Models may declare several stop tokens (Gemma 4 ends a turn with `<turn|>`, not `<eos>`).
+        # Without them generation always runs to `max_new_tokens` and the completion mask never closes.
+        eos_token_id = getattr(model.generation_config, "eos_token_id", None)
+        if eos_token_id is None:
+            eos_token_id = processing_class.eos_token_id
+        self.eos_token_ids = [eos_token_id] if isinstance(eos_token_id, int) else list(eos_token_id)
+
         self.generation_config = GenerationConfig(
             max_new_tokens=self.max_completion_length,
-            do_sample=True,  
+            do_sample=True,
             temperature=args.temperature,
             pad_token_id=pad_token_id,
+            eos_token_id=self.eos_token_ids,
         )
         self.beta = args.beta
         self.epsilon = args.epsilon
@@ -408,7 +427,9 @@ class Qwen2VLGRPOTrainer(Trainer):
         # "Could not estimate the number of tokens of the input, floating-point operations will not be computed." To
         # suppress this warning, we set the "estimate_tokens" key in the model's "warnings_issued" dictionary to True.
         # This acts as a flag to indicate that the warning has already been issued.
-        model.warnings_issued["estimate_tokens"] = True
+        # `warnings_issued` was dropped in transformers 5.x, where the warning no longer exists.
+        if hasattr(model, "warnings_issued"):
+            model.warnings_issued["estimate_tokens"] = True
 
         # Initialize the metrics
         self._metrics = defaultdict(list)
@@ -497,9 +518,25 @@ class Qwen2VLGRPOTrainer(Trainer):
             self._signature_columns = ["prompt"]
 
 
+    @staticmethod
+    def _extend_multimodal_inputs(multimodal_inputs, num_completion_tokens):
+        """Grow the sequence-aligned processor outputs to cover the appended completion tokens.
+
+        Completions are plain text, so the extra positions get the text marker (0). Everything
+        else the processor returned (per-image tensors such as `pixel_values`) is length
+        independent and passes through untouched.
+        """
+        extended = dict(multimodal_inputs)
+        for key in SEQUENCE_ALIGNED_KEYS:
+            value = extended.get(key)
+            if value is not None:
+                padding = value.new_zeros((value.size(0), num_completion_tokens))
+                extended[key] = torch.cat([value, padding], dim=1)
+        return extended
+
     # Get the per-token log probabilities for the completions for the model and the reference model
-    def _get_per_token_logps(self, model, input_ids, attention_mask, pixel_values, image_grid_thw):
-        logits = model(input_ids, attention_mask=attention_mask, pixel_values=pixel_values, image_grid_thw=image_grid_thw).logits  # (B, L, V)
+    def _get_per_token_logps(self, model, input_ids, attention_mask, multimodal_inputs):
+        logits = model(input_ids=input_ids, attention_mask=attention_mask, **multimodal_inputs).logits  # (B, L, V)
         logits = logits[:, :-1, :]  # (B, L-1, V), exclude the last logit: it corresponds to the next token pred
         input_ids = input_ids[:, 1:]  # (B, L-1), exclude the first input ID since we don't have logits for it
         # Compute the log probabilities for the input tokens. Use a loop to reduce memory peak.
@@ -544,7 +581,9 @@ class Qwen2VLGRPOTrainer(Trainer):
 
         prompt_inputs = self.processing_class(
             text=prompts_text,
-            images=images,
+            # One image group per prompt: a flat list is read as a single sample by processors
+            # that validate the image/text batch sizes (e.g. Gemma 4).
+            images=[[image] for image in images],
             return_tensors="pt",
             padding=True,
             padding_side="left",
@@ -553,10 +592,10 @@ class Qwen2VLGRPOTrainer(Trainer):
         prompt_inputs = super()._prepare_inputs(prompt_inputs)
 
         prompt_ids, prompt_mask = prompt_inputs["input_ids"], prompt_inputs["attention_mask"]
-        pixel_values = prompt_inputs["pixel_values"]
-        image_grid_thw = prompt_inputs["image_grid_thw"]
+        # Keep every other processor output as-is so the trainer works for any VLM: Qwen-VL emits
+        # `pixel_values`/`image_grid_thw`, Gemma 4 emits `pixel_values`/`image_position_ids`/`mm_token_type_ids`.
+        multimodal_inputs = {k: v for k, v in prompt_inputs.items() if k not in TOKEN_INPUT_KEYS}
 
-        
         if self.max_prompt_length is not None:
             prompt_ids = prompt_ids[:, -self.max_prompt_length :]
             prompt_inputs["input_ids"] = prompt_ids
@@ -576,7 +615,7 @@ class Qwen2VLGRPOTrainer(Trainer):
             # No need to repeat prompt_mask as we're not duplicating prompts during generation
 
         # Mask everything after the first EOS token
-        is_eos = completion_ids == self.processing_class.eos_token_id
+        is_eos = torch.isin(completion_ids, torch.tensor(self.eos_token_ids, device=completion_ids.device))
         eos_idx = torch.full((is_eos.size(0),), is_eos.size(1), dtype=torch.long, device=device)
         eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
         sequence_indices = torch.arange(is_eos.size(1), device=device).expand(is_eos.size(0), -1)
@@ -584,15 +623,14 @@ class Qwen2VLGRPOTrainer(Trainer):
 
         # Concatenate prompt_mask with completion_mask for logit computation
         attention_mask = torch.cat([prompt_mask, completion_mask], dim=1)  # (B, P+C)
-        pixel_values = prompt_inputs["pixel_values"]
-        image_grid_thw = prompt_inputs["image_grid_thw"]
+        multimodal_inputs = self._extend_multimodal_inputs(multimodal_inputs, completion_ids.size(1))
 
         with torch.no_grad():
             # When using num_iterations == 1, old_per_token_logps == per_token_logps, so we can skip its
             # computation here, and use per_token_logps.detach() instead.
             if self.num_iterations > 1:
                 old_per_token_logps = self._get_per_token_logps(
-                    model, prompt_completion_ids, attention_mask, pixel_values, image_grid_thw
+                    model, prompt_completion_ids, attention_mask, multimodal_inputs
                 )
                 old_per_token_logps = old_per_token_logps[:, prompt_length - 1:]
             else:
@@ -602,12 +640,12 @@ class Qwen2VLGRPOTrainer(Trainer):
                 ref_per_token_logps = None
             elif self.ref_model is not None:
                 ref_per_token_logps = self._get_per_token_logps(
-                    self.ref_model, prompt_completion_ids, attention_mask, pixel_values, image_grid_thw
+                    self.ref_model, prompt_completion_ids, attention_mask, multimodal_inputs
                 )
             else:
                 with self.accelerator.unwrap_model(model).disable_adapter():
                     ref_per_token_logps = self._get_per_token_logps(
-                        model, prompt_completion_ids, attention_mask, pixel_values, image_grid_thw
+                        model, prompt_completion_ids, attention_mask, multimodal_inputs
                     )
         if ref_per_token_logps is not None:
             ref_per_token_logps = ref_per_token_logps[:, prompt_length - 1:]
@@ -695,8 +733,7 @@ class Qwen2VLGRPOTrainer(Trainer):
             "old_per_token_logps": old_per_token_logps,
             "ref_per_token_logps": ref_per_token_logps,
             "advantages": advantages,
-            "pixel_values": pixel_values,
-            "image_grid_thw": image_grid_thw,
+            "multimodal_inputs": multimodal_inputs,
             "rates": rates
         }
 
@@ -716,15 +753,14 @@ class Qwen2VLGRPOTrainer(Trainer):
         rates = inputs["rates"]
         prompt_ids, prompt_mask = inputs["prompt_ids"], inputs["prompt_mask"]
         completion_ids, completion_mask = inputs["completion_ids"], inputs["completion_mask"]
-        pixel_values = inputs["pixel_values"]
-        image_grid_thw = inputs["image_grid_thw"]
-        
+        multimodal_inputs = inputs["multimodal_inputs"]
+
         # Concatenate for full sequence
         input_ids = torch.cat([prompt_ids, completion_ids], dim=1)
         attention_mask = torch.cat([prompt_mask, completion_mask], dim=1)
 
         # Get the current policy's log probabilities
-        per_token_logps = self._get_per_token_logps(model, input_ids, attention_mask, pixel_values, image_grid_thw)
+        per_token_logps = self._get_per_token_logps(model, input_ids, attention_mask, multimodal_inputs)
         # Get rid of the prompt (-1 because of the shift done in get_per_token_logps)
         per_token_logps = per_token_logps[:, prompt_ids.size(1) - 1:]
 
