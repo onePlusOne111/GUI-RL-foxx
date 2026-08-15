@@ -1,8 +1,9 @@
 #!/bin/bash
-# GRPO RL (LoRA) of the Gemma4 grounding checkpoint on MolmoPoint point+bbox data.
-# Base = merged 400-step SFT model; a fresh LoRA adapter (r16/a32) is trained on top.
-# Reward: format(0.1) + point(0.9, SE-GUI point-vs-box: inside-box + quadratic decay).
 set -euo pipefail
+# Use GUI-G1 env directly (avoid conda activate's set -u + NVCC_PREPEND_FLAGS conflict)
+export CUDA_HOME=/nfs/miniconda3/envs/GUI-G1
+export PATH=/nfs/miniconda3/envs/GUI-G1/bin:$PATH
+TORCHRUN=/nfs/miniconda3/envs/GUI-G1/bin/torchrun
 
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -18,7 +19,7 @@ export LOG_PATH="./debug_log_$RUN_NAME.txt"
 # point import at the wyx copy of the code (do not touch the shared env editable install)
 export PYTHONPATH="/nfs/wyx/GUI-G1-main/src/open-r1-multimodal/src${PYTHONPATH:+:$PYTHONPATH}"
 
-torchrun --nproc_per_node="$NPROC" \
+$TORCHRUN --nproc_per_node="$NPROC" \
     --nnodes="1" \
     --node_rank="0" \
     --master_addr="127.0.0.1" \

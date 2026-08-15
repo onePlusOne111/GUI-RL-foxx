@@ -150,6 +150,49 @@ class GRPOScriptArguments(ScriptArguments):
 class GRPOModelConfig(ModelConfig):
     freeze_vision_modules: bool = False
 
+
+class SwanlabRawCallback(__import__("transformers").TrainerCallback):
+    """Log metrics to swanlab with sectioned keys (verl-style dashboard groups),
+    bypassing HF rewrite_logs' forced "train/" prefix on EVERYTHING.
+
+    Key mapping -> swanlab sections:
+      loss/grad_norm/lr/epoch/clip_ratio/reward/reward_std -> train/
+      rewards/<fn>_reward                              -> reward/<fn>
+      rollout/... reward/...                           -> kept as-is (already sectioned)
+    """
+
+    _CORE_MAP = {
+        "loss": "train/loss",
+        "grad_norm": "train/grad_norm",
+        "learning_rate": "train/learning_rate",
+        "epoch": "train/epoch",
+        "clip_ratio": "train/clip_ratio",
+        "reward": "train/reward",
+        "reward_std": "train/reward_std",
+    }
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if logs is None or not state.is_world_process_zero:
+            return
+        try:
+            import swanlab
+            payload = {}
+            for k, v in logs.items():
+                if not isinstance(v, (int, float)) or isinstance(v, bool):
+                    continue
+                if k in self._CORE_MAP:
+                    payload[self._CORE_MAP[k]] = float(v)
+                elif k == "completion_length":
+                    payload["rollout/completion_length_mean"] = float(v)
+                elif k.startswith("rewards/") and k.endswith("_reward"):
+                    payload[f"reward/{k[len('rewards/'):-len('_reward')]}"] = float(v)
+                else:
+                    payload[k] = float(v)
+            if payload:
+                swanlab.log(payload, step=state.global_step)
+        except Exception as e:
+            print(f"[swanlab-raw] log failed: {e}")
+
 class LazySupervisedDataset(Dataset):
     def __init__(self, data_path: str, script_args: GRPOScriptArguments):
         super(LazySupervisedDataset, self).__init__()
@@ -495,6 +538,42 @@ def main(script_args, training_args, model_args):
         min_pixels=script_args.min_pixels,
         dtype=model_args.dtype,
     )
+
+    # ---- swanlab: fully mirror verl's Tracking (rl_autoglm) ----
+    # login -> init(project, experiment_name, config, logdir, mode). A custom
+    # callback then logs RAW keys (no rewrite_logs "train/" prefix), so swanlab
+    # groups metrics into verl-style sections (rollout/, reward/).
+    _report_to = getattr(training_args, "report_to", None) or []
+    if os.environ.get("LOCAL_RANK", "0") == "0" and os.environ.get("SWANLAB_API_KEY"):
+        trainer.add_callback(SwanlabRawCallback())
+        try:
+            import swanlab
+            _key = os.environ.get("SWANLAB_API_KEY", None)
+            if _key:
+                swanlab.login(_key)  # verl tracking.py: overwrite previous login
+            swanlab.init(
+                project="gemma4_point_rl",  # do NOT set SWANLAB_PROJECT env (swanlab 0.9.4 pydantic bug)
+                experiment_name=getattr(training_args, "run_name", None) or "grpo",
+                config={
+                    "FRAMEWORK": "gui-g1-grpo",
+                    "model": model_args.model_name_or_path,
+                    "dataset": script_args.dataset_name,
+                    "reward_funcs": script_args.reward_funcs,
+                    "lr": training_args.learning_rate,
+                    "num_generations": training_args.num_generations,
+                    "temperature": training_args.temperature,
+                    "per_device_train_batch_size": training_args.per_device_train_batch_size,
+                    "gradient_accumulation_steps": training_args.gradient_accumulation_steps,
+                    "use_peft": model_args.use_peft,
+                    "lora_r": model_args.lora_r,
+                    "lora_alpha": model_args.lora_alpha,
+                },
+                logdir=os.environ.get("SWANLAB_LOG_DIR", "swanlog"),
+                mode=os.environ.get("SWANLAB_MODE", "cloud"),
+            )
+            print("[swanlab] pre-init done (verl-style)")
+        except Exception as e:
+            print(f"[swanlab] pre-init failed: {e}")
 
     # Train and push the model to the Hub
     trainer.train()

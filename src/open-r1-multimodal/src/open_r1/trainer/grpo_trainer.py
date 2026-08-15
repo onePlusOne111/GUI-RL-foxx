@@ -754,21 +754,63 @@ class Qwen2VLGRPOTrainer(Trainer):
         )
         advantages = advantages[process_slice]
 
-        # Log the metrics
-        completion_length = self.accelerator.gather_for_metrics(completion_mask.sum(1)).float().mean().item()
-        self._metrics["completion_length"].append(completion_length)
+        # Log the metrics — gather full tensors on ALL ranks (collectives must match)
+        _g_clen = self.accelerator.gather_for_metrics(completion_mask.sum(1)).float()
+        self._metrics["completion_length"].append(_g_clen.mean().item())
 
-        reward_per_func = self.accelerator.gather_for_metrics(rewards_per_func).mean(0)
+        _g_rpf = self.accelerator.gather_for_metrics(rewards_per_func)
         for i, reward_func in enumerate(self.reward_funcs):
-            if isinstance(reward_func, PreTrainedModel):
-                reward_func_name = reward_func.config._name_or_path.split("/")[-1]
-            else:
-                reward_func_name = reward_func.__name__
-            self._metrics[f"rewards/{reward_func_name}"].append(reward_per_func[i].item())
+            reward_func_name = (reward_func.config._name_or_path.split("/")[-1]
+                                if isinstance(reward_func, PreTrainedModel)
+                                else reward_func.__name__)
+            self._metrics[f"rewards/{reward_func_name}"].append(_g_rpf[:, i].mean().item())
 
-        self._metrics["reward"].append(self.accelerator.gather_for_metrics(rewards).mean().item())
+        _g_rewards = self.accelerator.gather_for_metrics(rewards)
+        self._metrics["reward"].append(_g_rewards.mean().item())
 
-        self._metrics["reward_std"].append(self.accelerator.gather_for_metrics(std_grouped_rewards).mean().item())
+        self._metrics["reward_std"].append(
+            self.accelerator.gather_for_metrics(std_grouped_rewards).mean().item())
+
+        # ---- verl-style rich metrics via self._metrics (HF callback → swanlab) ----
+        # Keys use "/" sections (rollout/, reward/) so swanlab groups them like verl.
+        # The custom SwanlabRawCallback (registered in grpo_rec.py) logs these WITHOUT
+        # rewrite_logs' "train/" prefix. No collectives inside rank guards; no direct
+        # network I/O in the training loop (the callback handles upload after the step).
+        self._metrics["rollout/completion_length_max"].append(_g_clen.max().item())
+        self._metrics["rollout/completion_length_min"].append(_g_clen.min().item())
+        self._metrics["rollout/completion_length_p90"].append(torch.quantile(_g_clen, 0.9).item())
+        self._metrics["reward/max"].append(_g_rewards.max().item())
+        self._metrics["reward/min"].append(_g_rewards.min().item())
+        self._metrics["reward/std_across_batch"].append(_g_rewards.std().item())
+        for _i, _rf in enumerate(self.reward_funcs):
+            _fn = (_rf.__name__ if not isinstance(_rf, PreTrainedModel)
+                   else _rf.config._name_or_path.split("/")[-1])
+            _fn = _fn.replace("_reward", "")  # format_reward -> format, point_reward -> point
+            self._metrics[f"reward/{_fn}_std"].append(_g_rpf[:, _i].std().item())
+            if "format" in _fn.lower():
+                self._metrics["reward/format_success_rate"].append((_g_rpf[:, _i] > 0).float().mean().item())
+        # live grounding accuracy on the rollouts (local completions, no collective)
+        try:
+            import re as _re
+            _cre = _re.compile(r'"coordinate"\s*:\s*\[\s*([0-9]+)\s*,\s*([0-9]+)\s*\]')
+            _dists = []
+            for _ci, _ex in zip(completions, inputs):
+                _txt = (_ci[0]["content"] if (isinstance(_ci, list) and _ci and isinstance(_ci[0], dict))
+                        else str(_ci))
+                _m = _cre.search(_txt)
+                _sol = _ex.get("solution") if isinstance(_ex, dict) else None
+                if _m and isinstance(_sol, (list, tuple)) and len(_sol) >= 4:
+                    _px, _py = float(_m.group(1)), float(_m.group(2))
+                    _cx = (float(_sol[0]) + float(_sol[2])) / 2.0
+                    _cy = (float(_sol[1]) + float(_sol[3])) / 2.0
+                    _dists.append(((_px - _cx) ** 2 + (_py - _cy) ** 2) ** 0.5)
+            if _dists:
+                for _k in (10, 30, 50, 100):
+                    self._metrics[f"rollout/acc_{_k}"].append(sum(1 for _d in _dists if _d <= _k) / len(_dists))
+                self._metrics["rollout/err_mean"].append(sum(_dists) / len(_dists))
+        except Exception:
+            pass
+
 
         return {
             "prompt_ids": prompt_ids,
