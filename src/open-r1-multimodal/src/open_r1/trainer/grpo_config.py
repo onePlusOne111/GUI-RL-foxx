@@ -49,6 +49,8 @@ class GRPOConfig(TrainingArguments):
             must be divisible by this value.
         temperature (`float`, *optional*, defaults to `0.9`):
             Temperature for sampling. The higher the temperature, the more random the completions.
+        top_p (`float`, *optional*, defaults to `1.0`):
+            Nucleus sampling probability. Must be in (0, 1]. `1.0` considers all tokens.
         max_completion_length (`int` or `None`, *optional*, defaults to `256`):
             Maximum length of the generated completion.
         ds3_gather_for_generation (`bool`, *optional*, defaults to `True`):
@@ -155,6 +157,12 @@ class GRPOConfig(TrainingArguments):
     temperature: Optional[float] = field(
         default=0.9,
         metadata={"help": "Temperature for sampling. The higher the temperature, the more random the completions."},
+    )
+    top_p: Optional[float] = field(
+        default=1.0,
+        metadata={
+            "help": "Nucleus sampling probability. Must be in (0, 1]. Set to 1.0 to consider all tokens."
+        },
     )
     max_completion_length: Optional[int] = field(
         default=256,

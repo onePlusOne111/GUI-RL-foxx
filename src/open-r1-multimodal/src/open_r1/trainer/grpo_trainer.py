@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import os
+import re
 import textwrap
 from collections import defaultdict
 from typing import Any, Callable, Optional, Union, Sized
@@ -193,6 +195,10 @@ class Qwen2VLGRPOTrainer(Trainer):
                   [Using a custom reward function](#using-a-custom-reward-function).
             - A list of reward functions, where each item can independently be any of the above types. Mixing different
             types within the list (e.g., a string model ID and a custom reward function) is allowed.
+        monitor_funcs (`list[RewardFunc]`, *optional*, defaults to `None`):
+            Custom reward functions called on every rollout for observability only. Their scores are
+            logged under `monitor/<name>_*` and stored in the trajectory dump, but are excluded from
+            the reward sum, so they never influence the advantage.
         args ([`GRPOConfig`], *optional*, defaults to `None`):
             Configuration for this trainer. If `None`, a default configuration is used.
         train_dataset ([`~datasets.Dataset`] or [`~datasets.IterableDataset`]):
@@ -246,6 +252,7 @@ class Qwen2VLGRPOTrainer(Trainer):
         min_pixels: Optional[int] = 3136,
         attn_implementation: str = "flash_attention_2",
         dtype: str = "bfloat16",
+        monitor_funcs: Optional[list[RewardFunc]] = None,
     ):
         # Args
         if args is None:
@@ -363,6 +370,10 @@ class Qwen2VLGRPOTrainer(Trainer):
                 )
         self.reward_funcs = reward_funcs
 
+        # Metric-only functions: scored on every rollout for observability, excluded from the
+        # reward sum that produces the advantage.
+        self.monitor_funcs = list(monitor_funcs) if monitor_funcs else []
+
         # Reward processing class
         if reward_processing_classes is None:
             reward_processing_classes = [None] * len(reward_funcs)
@@ -407,8 +418,15 @@ class Qwen2VLGRPOTrainer(Trainer):
             max_new_tokens=self.max_completion_length,
             do_sample=True,
             temperature=args.temperature,
+            top_p=getattr(args, "top_p", 1.0),
             pad_token_id=pad_token_id,
             eos_token_id=self.eos_token_ids,
+            use_cache=True,
+            output_attentions=False,
+            output_hidden_states=False,
+            # torch.compile / CUDA graphs persist on the module and look like a
+            # slowly growing GPU footprint across GRPO generate() calls.
+            disable_compile=True,
         )
         self.beta = args.beta
         self.epsilon = args.epsilon
@@ -454,15 +472,8 @@ class Qwen2VLGRPOTrainer(Trainer):
                 f"divisible by the number of generations per prompt ({self.num_generations}). Given the current train "
                 f"batch size, the valid values for the number of generations are: {possible_values}."
             )
-        if self.args.eval_strategy != "no":
-            global_batch_size = args.per_device_eval_batch_size * num_processes
-            possible_values = [n_gen for n_gen in range(2, global_batch_size + 1) if (global_batch_size) % n_gen == 0]
-            if self.num_generations not in possible_values:
-                raise ValueError(
-                    f"The global eval batch size ({num_processes} x {args.per_device_eval_batch_size}) must be evenly "
-                    f"divisible by the number of generations per prompt ({self.num_generations}). Given the current "
-                    f"eval batch size, the valid values for the number of generations are: {possible_values}."
-                )
+        # Click-acc eval generates one greedy completion per sample, so the
+        # train-time num_generations constraint does not apply to eval batch size.
 
         # Ensure each process receives a unique seed to prevent duplicate completions when generating with
         # transformers if num_generations exceeds per_device_train_batch_size. We could skip it if we use vLLM, but
@@ -533,17 +544,53 @@ class Qwen2VLGRPOTrainer(Trainer):
                 extended[key] = torch.cat([value, padding], dim=1)
         return extended
 
+    @staticmethod
+    def _clear_generate_cache(module):
+        """Drop KV caches that generate() may leave on the module (Gemma 4 / transformers)."""
+        seen = set()
+        cur = module
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            if getattr(cur, "_cache", None) is not None:
+                cur._cache = None
+            get_base = getattr(cur, "get_base_model", None)
+            cur = get_base() if callable(get_base) else None
+
+    def _release_cuda(self, empty_cache: bool = False):
+        gc.collect()
+        if empty_cache and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     # Get the per-token log probabilities for the completions for the model and the reference model
-    def _get_per_token_logps(self, model, input_ids, attention_mask, multimodal_inputs):
-        logits = model(input_ids=input_ids, attention_mask=attention_mask, **multimodal_inputs).logits  # (B, L, V)
-        logits = logits[:, :-1, :]  # (B, L-1, V), exclude the last logit: it corresponds to the next token pred
-        input_ids = input_ids[:, 1:]  # (B, L-1), exclude the first input ID since we don't have logits for it
+    def _get_per_token_logps(self, model, input_ids, attention_mask, multimodal_inputs, logits_to_keep=None):
+        # Gemma 4 vocab is 262144. Materializing (B, prompt+completion, V) logits is the
+        # main source of "GPU memory slowly climbs": CUDA reserved memory tracks the
+        # longest prompt seen. `logits_to_keep=C+1` only scores completion tokens.
+        forward_kwargs = dict(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            use_cache=False,
+            **multimodal_inputs,
+        )
+        if logits_to_keep is not None:
+            forward_kwargs["logits_to_keep"] = logits_to_keep + 1
+        outputs = model(**forward_kwargs)
+        logits = outputs.logits
+        del outputs
+        if logits_to_keep is not None:
+            logits = logits[:, :-1, :]
+            input_ids = input_ids[:, -logits_to_keep:]
+        else:
+            logits = logits[:, :-1, :]
+            input_ids = input_ids[:, 1:]
         # Compute the log probabilities for the input tokens. Use a loop to reduce memory peak.
         per_token_logps = []
-        for logits_row, input_ids_row in zip(logits, input_ids):
-            log_probs = logits_row.log_softmax(dim=-1)
-            token_log_prob = torch.gather(log_probs, dim=1, index=input_ids_row.unsqueeze(1)).squeeze(1)
+        for i in range(logits.size(0)):
+            log_probs = logits[i].log_softmax(dim=-1)
+            token_log_prob = torch.gather(log_probs, dim=1, index=input_ids[i].unsqueeze(1)).squeeze(1)
             per_token_logps.append(token_log_prob)
+            del log_probs
+        del logits
         return torch.stack(per_token_logps)
 
 
@@ -551,13 +598,103 @@ class Qwen2VLGRPOTrainer(Trainer):
         # Simple pass-through, just like original
         return inputs
 
-    def _log_trajectories(self, prompts, completions, inputs, rewards_per_func):
+    def _tokenizer(self):
+        pc = self.processing_class
+        return getattr(pc, "tokenizer", pc)
+
+    def _rollout_token_log_path(self):
+        """Absolute path for this rank's rollout token dump.
+
+        Uses `LOG_PATH` from the launch script when `DEBUG_MODE=true`, e.g.
+        `debug_log_<run>_tokens_rank{R}.txt` next to the existing reward debug logs.
+        """
+        log_path = os.getenv("LOG_PATH") or os.path.join(self.args.output_dir, "debug_log.txt")
+        root, ext = os.path.splitext(log_path)
+        if not ext:
+            ext = ".txt"
+        path = f"{root}_tokens_rank{self.accelerator.process_index}{ext}"
+        return os.path.abspath(path)
+
+    def _log_rollout_tokens(self, prompt_ids, prompt_mask, completion_ids, completion_mask):
+        """Write the token ids that entered `generate` and the ids it returned.
+
+        Gated by `DEBUG_MODE=true` (already set in the training script). Each rank
+        writes its own file so concurrent appends do not interleave. `ROLLOUT_TOKEN_LOG_MAX`
+        caps samples per rank per step (`-1` = all, default 4).
+        """
+        if os.getenv("DEBUG_MODE") != "true":
+            return
+        try:
+            max_n = int(os.getenv("ROLLOUT_TOKEN_LOG_MAX", "4"))
+        except ValueError:
+            max_n = 4
+        n = prompt_ids.size(0) if max_n < 0 else min(prompt_ids.size(0), max_n)
+        if n <= 0:
+            return
+
+        tok = self._tokenizer()
+        path = self._rollout_token_log_path()
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        if not getattr(self, "_rollout_token_log_announced", False):
+            if self.accelerator.is_main_process:
+                print(f"[rollout tokens] dumping input/output ids to {path}", flush=True)
+            self._rollout_token_log_announced = True
+
+        step = self.state.global_step
+        rank = self.accelerator.process_index
+        prompt_cpu = prompt_ids.detach().cpu()
+        mask_cpu = prompt_mask.detach().cpu()
+        comp_cpu = completion_ids.detach().cpu()
+        comp_mask_cpu = completion_mask.detach().cpu()
+
+        def _ids_to_tokens(ids):
+            convert = getattr(tok, "convert_ids_to_tokens", None)
+            if convert is None:
+                return None
+            try:
+                return convert(ids)
+            except Exception:
+                return None
+
+        def _decode(ids):
+            try:
+                return tok.decode(ids, skip_special_tokens=False)
+            except Exception:
+                return ""
+
+        with open(path, "a", encoding="utf-8") as f:
+            for i in range(n):
+                # Full row fed to generate (left-padded). Also the unpadded prompt.
+                raw_in = prompt_cpu[i].tolist()
+                unpadded_in = prompt_cpu[i][mask_cpu[i].bool()].tolist()
+                raw_out = comp_cpu[i].tolist()
+                unpadded_out = comp_cpu[i][comp_mask_cpu[i].bool()].tolist()
+                f.write(
+                    f"------------- step={step} rank={rank} sample={i}/{prompt_ids.size(0)} "
+                    f"in_len={len(unpadded_in)}/{len(raw_in)} out_len={len(unpadded_out)}/{len(raw_out)} -------------\n"
+                )
+                f.write(f"input_ids (unpadded, actually consumed): {unpadded_in}\n")
+                f.write(f"input_ids (raw, as passed to generate, left-pad included): {raw_in}\n")
+                in_tokens = _ids_to_tokens(unpadded_in)
+                if in_tokens is not None:
+                    f.write(f"input_tokens: {in_tokens}\n")
+                f.write(f"input_text: {_decode(unpadded_in)}\n")
+                f.write(f"output_ids (unpadded, until EOS): {unpadded_out}\n")
+                f.write(f"output_ids (raw, including post-EOS pad): {raw_out}\n")
+                out_tokens = _ids_to_tokens(unpadded_out)
+                if out_tokens is not None:
+                    f.write(f"output_tokens: {out_tokens}\n")
+                f.write(f"output_text: {_decode(unpadded_out)}\n")
+
+    def _log_trajectories(self, prompts, completions, inputs, rewards_per_func, monitors_per_func=None):
         """Persist every generated trajectory with its per-function rewards.
 
         Each rank writes its own file (`trajectories_rank{R}.jsonl`) under `output_dir`
         so all completions across processes are captured without cross-rank text gather.
         Called with the *local* (pre-gather) rewards_per_func, which is aligned 1:1 with
         `completions`/`inputs` (see how the custom reward functions consume them).
+        `monitors_per_func` holds the metric-only scores, stored under a separate key so
+        the optimized reward stays unambiguous.
         """
         import json as _json
         out_dir = self.args.output_dir
@@ -565,6 +702,9 @@ class Qwen2VLGRPOTrainer(Trainer):
         path = os.path.join(out_dir, f"trajectories_rank{self.accelerator.process_index}.jsonl")
         func_names = [
             getattr(f, "__name__", f"func{i}") for i, f in enumerate(self.reward_funcs)
+        ]
+        monitor_names = [
+            getattr(f, "__name__", f"monitor{i}") for i, f in enumerate(self.monitor_funcs)
         ]
         step = self.state.global_step
         rank = self.accelerator.process_index
@@ -592,13 +732,24 @@ class Qwen2VLGRPOTrainer(Trainer):
                     },
                     "reward_total": float(rewards_per_func[i].sum().item()),
                 }
+                if monitors_per_func is not None and monitor_names:
+                    rec["monitors"] = {
+                        monitor_names[j]: float(monitors_per_func[i, j].item())
+                        for j in range(len(monitor_names))
+                    }
                 f.write(_json.dumps(rec, ensure_ascii=False) + "\n")
 
     def _generate_and_score_completions(self, inputs: dict[str, Union[torch.Tensor, Any]], model) -> dict[str, Union[torch.Tensor, Any]]:
         device = self.accelerator.device
         prompts = [x["prompt"] for x in inputs]
         rates = [x["rate"] for x in inputs]
-        prompts_text = [maybe_apply_chat_template(example, self.processing_class)["prompt"] for example in inputs]
+        # Match evaluate() / vLLM eval: Gemma 4's template is inverted —
+        # `enable_thinking=False` (also the default) emits the closed
+        # `<|channel>thought\n<channel|>` prefix; True injects `<|think|>`.
+        prompts_text = [
+            maybe_apply_chat_template(example, self.processing_class, enable_thinking=False)["prompt"]
+            for example in inputs
+        ]
         # Handle both pre-loaded images and image paths
         images = []
         for x in inputs:
@@ -631,6 +782,11 @@ class Qwen2VLGRPOTrainer(Trainer):
             padding_side="left",
             add_special_tokens=False,
         )
+        for img in images:
+            close = getattr(img, "close", None)
+            if callable(close):
+                close()
+        del images
         prompt_inputs = super()._prepare_inputs(prompt_inputs)
 
         prompt_ids, prompt_mask = prompt_inputs["input_ids"], prompt_inputs["attention_mask"]
@@ -646,15 +802,18 @@ class Qwen2VLGRPOTrainer(Trainer):
 
         # Generate completions
         with unwrap_model_for_generation(model, self.accelerator) as unwrapped_model:
-            prompt_completion_ids = unwrapped_model.generate(
-                **prompt_inputs, 
-                generation_config=self.generation_config
-            )
+            with torch.inference_mode():
+                prompt_completion_ids = unwrapped_model.generate(
+                    **prompt_inputs,
+                    generation_config=self.generation_config,
+                )
+            self._clear_generate_cache(unwrapped_model)
 
             prompt_length = prompt_ids.size(1)
             prompt_ids = prompt_completion_ids[:, :prompt_length]
             completion_ids = prompt_completion_ids[:, prompt_length:]
             # No need to repeat prompt_mask as we're not duplicating prompts during generation
+        del prompt_inputs
 
         # Mask everything after the first EOS token
         is_eos = torch.isin(completion_ids, torch.tensor(self.eos_token_ids, device=completion_ids.device))
@@ -663,18 +822,22 @@ class Qwen2VLGRPOTrainer(Trainer):
         sequence_indices = torch.arange(is_eos.size(1), device=device).expand(is_eos.size(0), -1)
         completion_mask = (sequence_indices <= eos_idx.unsqueeze(1)).int()
 
+        # Dump the token ids that entered generate / came back from it.
+        self._log_rollout_tokens(prompt_ids, prompt_mask, completion_ids, completion_mask)
+
         # Concatenate prompt_mask with completion_mask for logit computation
         attention_mask = torch.cat([prompt_mask, completion_mask], dim=1)  # (B, P+C)
         multimodal_inputs = self._extend_multimodal_inputs(multimodal_inputs, completion_ids.size(1))
 
+        completion_len = completion_ids.size(1)
         with torch.no_grad():
             # When using num_iterations == 1, old_per_token_logps == per_token_logps, so we can skip its
             # computation here, and use per_token_logps.detach() instead.
             if self.num_iterations > 1:
                 old_per_token_logps = self._get_per_token_logps(
-                    model, prompt_completion_ids, attention_mask, multimodal_inputs
+                    model, prompt_completion_ids, attention_mask, multimodal_inputs,
+                    logits_to_keep=completion_len,
                 )
-                old_per_token_logps = old_per_token_logps[:, prompt_length - 1:]
             else:
                 old_per_token_logps = None
 
@@ -682,15 +845,15 @@ class Qwen2VLGRPOTrainer(Trainer):
                 ref_per_token_logps = None
             elif self.ref_model is not None:
                 ref_per_token_logps = self._get_per_token_logps(
-                    self.ref_model, prompt_completion_ids, attention_mask, multimodal_inputs
+                    self.ref_model, prompt_completion_ids, attention_mask, multimodal_inputs,
+                    logits_to_keep=completion_len,
                 )
             else:
                 with self.accelerator.unwrap_model(model).disable_adapter():
                     ref_per_token_logps = self._get_per_token_logps(
-                        model, prompt_completion_ids, attention_mask, multimodal_inputs
+                        model, prompt_completion_ids, attention_mask, multimodal_inputs,
+                        logits_to_keep=completion_len,
                     )
-        if ref_per_token_logps is not None:
-            ref_per_token_logps = ref_per_token_logps[:, prompt_length - 1:]
 
         # Decode the generated completions
         completions = self.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
@@ -699,6 +862,15 @@ class Qwen2VLGRPOTrainer(Trainer):
 
         # Compute the rewards
         # No need to duplicate prompts as we're not generating multiple completions per prompt
+
+        # `RepeatRandomSampler` already emits each prompt `num_generations` times and generation
+        # returns one completion per row, so every input column is aligned 1:1 with `completions`
+        # and must NOT be repeated again here (that shifted every group onto the first row's GT).
+        reward_kwargs = {
+            key: [example[key] for example in inputs]
+            for key in inputs[0].keys()
+            if key not in ["prompt", "completion"]
+        }
 
         rewards_per_func = torch.zeros(len(prompts), len(self.reward_funcs), device=device)
         for i, (reward_func, reward_processing_class) in enumerate(
@@ -717,17 +889,18 @@ class Qwen2VLGRPOTrainer(Trainer):
                 with torch.inference_mode():
                     rewards_per_func[:, i] = reward_func(**reward_inputs).logits[:, 0]  # Shape (B*G,)
             else:
-                # Repeat all input columns (but "prompt" and "completion") to match the number of generations
-                reward_kwargs = {key: [] for key in inputs[0].keys() if key not in ["prompt", "completion"]}
-                for key in reward_kwargs:
-                    for example in inputs:
-                        # Repeat each value in the column for `num_generations` times
-                        reward_kwargs[key].extend([example[key]] * self.num_generations)
                 output_reward_func = reward_func(prompts=prompts, completions=completions, **reward_kwargs)
                 rewards_per_func[:, i] = torch.tensor(output_reward_func, dtype=torch.float32, device=device)
 
+        # Diagnostics scored on the same rollouts. Deliberately kept out of `rewards` below so
+        # they are observable in the logs without ever reaching the advantage.
+        monitors_per_func = torch.zeros(len(prompts), len(self.monitor_funcs), device=device)
+        for i, monitor_func in enumerate(self.monitor_funcs):
+            output_monitor_func = monitor_func(prompts=prompts, completions=completions, **reward_kwargs)
+            monitors_per_func[:, i] = torch.tensor(output_monitor_func, dtype=torch.float32, device=device)
+
         # Persist every trajectory with its per-function rewards (local, pre-gather).
-        self._log_trajectories(prompts, completions, inputs, rewards_per_func)
+        self._log_trajectories(prompts, completions, inputs, rewards_per_func, monitors_per_func)
 
         # Gather rewards across processes
         rewards_per_func = self.accelerator.gather(rewards_per_func)
@@ -786,9 +959,22 @@ class Qwen2VLGRPOTrainer(Trainer):
             _fn = (_rf.__name__ if not isinstance(_rf, PreTrainedModel)
                    else _rf.config._name_or_path.split("/")[-1])
             _fn = _fn.replace("_reward", "")  # format_reward -> format, point_reward -> point
+            self._metrics[f"reward/{_fn}_mean"].append(_g_rpf[:, _i].mean().item())
             self._metrics[f"reward/{_fn}_std"].append(_g_rpf[:, _i].std().item())
             if "format" in _fn.lower():
                 self._metrics["reward/format_success_rate"].append((_g_rpf[:, _i] > 0).float().mean().item())
+        # Monitor-only functions get their own "monitor/" section so they are never mistaken for
+        # terms of the optimized reward. `monitor_funcs` is identical on every rank, so guarding
+        # the gather still leaves the collective in lockstep.
+        if self.monitor_funcs:
+            _g_mon = self.accelerator.gather_for_metrics(monitors_per_func)
+            for _i, _mf in enumerate(self.monitor_funcs):
+                _name = getattr(_mf, "__name__", f"monitor{_i}")
+                # Keep the original function name (hit_reward / distance_reward) so the
+                # HF stdout dict and swanlab both show the names used in --monitor_funcs.
+                self._metrics[f"monitor/{_name}"].append(_g_mon[:, _i].mean().item())
+                self._metrics[f"monitor/{_name}_std"].append(_g_mon[:, _i].std().item())
+                self._metrics[f"monitor/{_name}_max"].append(_g_mon[:, _i].max().item())
         # live grounding accuracy on the rollouts (local completions, no collective)
         try:
             import re as _re
@@ -828,10 +1014,18 @@ class Qwen2VLGRPOTrainer(Trainer):
         if return_outputs:
             raise ValueError("The GRPOTrainer does not support returning outputs")
     
-        # Check if we need to generate new completions or use buffered ones
+        # After the previous optimizer step, return leftover CUDA blocks from
+        # generate() KV cache / variable-length logits so occupancy does not ratchet.
+        if self._step > 0 and self._step % self.args.gradient_accumulation_steps == 0:
+            self._release_cuda(empty_cache=True)
+
+        # Check if we need to generate new completions or use buffered ones.
+        # num_iterations==1 never rereads the buffer; keeping 16 GPU batches there
+        # (pixel_values included) is wasted reserved memory.
         if self.state.global_step % self.num_iterations == 0:
             inputs = self._generate_and_score_completions(inputs, model)
-            self._buffered_inputs[self._step % self.args.gradient_accumulation_steps] = inputs
+            if self.num_iterations > 1:
+                self._buffered_inputs[self._step % self.args.gradient_accumulation_steps] = inputs
         else:
             inputs = self._buffered_inputs[self._step % self.args.gradient_accumulation_steps]
         self._step += 1
@@ -846,10 +1040,11 @@ class Qwen2VLGRPOTrainer(Trainer):
         input_ids = torch.cat([prompt_ids, completion_ids], dim=1)
         attention_mask = torch.cat([prompt_mask, completion_mask], dim=1)
 
-        # Get the current policy's log probabilities
-        per_token_logps = self._get_per_token_logps(model, input_ids, attention_mask, multimodal_inputs)
-        # Get rid of the prompt (-1 because of the shift done in get_per_token_logps)
-        per_token_logps = per_token_logps[:, prompt_ids.size(1) - 1:]
+        # Get the current policy's log probabilities (completion tokens only)
+        per_token_logps = self._get_per_token_logps(
+            model, input_ids, attention_mask, multimodal_inputs,
+            logits_to_keep=completion_ids.size(1),
+        )
 
         # Get the advantages from inputs
         advantages = inputs["advantages"]
@@ -888,11 +1083,168 @@ class Qwen2VLGRPOTrainer(Trainer):
     def log(self, logs: dict[str, float], start_time: Optional[float] = None) -> None:
         metrics = {key: sum(val) / len(val) for key, val in self._metrics.items()}  # average the metrics
         logs = {**logs, **metrics}
+        if torch.cuda.is_available() and self.accelerator.is_main_process:
+            logs["gpu/allocated_gb"] = torch.cuda.memory_allocated() / (1024 ** 3)
+            logs["gpu/reserved_gb"] = torch.cuda.memory_reserved() / (1024 ** 3)
         if version.parse(transformers.__version__) >= version.parse("4.47.0.dev0"):
             super().log(logs, start_time)
         else:  # transformers<=4.46
             super().log(logs)
         self._metrics.clear()
+
+    _EVAL_FORMAT_RE = re.compile(
+        r'<answer>do\(name="Tap", arguments = \{"coordinate":\['
+        r'(0|[1-9][0-9]{0,2}|1000),(0|[1-9][0-9]{0,2}|1000)'
+        r'\]\}\)</answer>'
+    )
+
+    @staticmethod
+    def _eval_parse_xy(text: str):
+        from open_r1.click_metrics import parse_click_xy
+        return parse_click_xy(text)
+
+    @staticmethod
+    def _eval_point_in_bbox(xy, box) -> bool:
+        from open_r1.click_metrics import point_in_bbox
+        return point_in_bbox(xy, box)
+
+    def _generate_eval_completions(self, inputs, model, generation_config):
+        """Greedy generate one completion per eval sample. Returns decoded strings."""
+        prompts_text = [
+            maybe_apply_chat_template(example, self.processing_class, enable_thinking=False)["prompt"]
+            for example in inputs
+        ]
+        images = []
+        for x in inputs:
+            if "image" in x:
+                img = x["image"]
+            else:
+                img = PIL.Image.open(x["image_path"])
+            w, h = img.size
+            if w < 28 or h < 28:
+                if w < h:
+                    new_w, new_h = 28, int(h * (28 / w))
+                else:
+                    new_h, new_w = 28, int(w * (28 / h))
+                img = img.resize((new_w, new_h), PIL.Image.Resampling.LANCZOS)
+            images.append(img)
+
+        prompt_inputs = self.processing_class(
+            text=prompts_text,
+            images=[[image] for image in images],
+            return_tensors="pt",
+            padding=True,
+            padding_side="left",
+            add_special_tokens=False,
+        )
+        for img in images:
+            close = getattr(img, "close", None)
+            if callable(close):
+                close()
+        del images
+        prompt_inputs = super()._prepare_inputs(prompt_inputs)
+        prompt_ids = prompt_inputs["input_ids"]
+        if self.max_prompt_length is not None:
+            prompt_ids = prompt_ids[:, -self.max_prompt_length :]
+            prompt_inputs["input_ids"] = prompt_ids
+            prompt_inputs["attention_mask"] = prompt_inputs["attention_mask"][:, -self.max_prompt_length :]
+
+        with unwrap_model_for_generation(model, self.accelerator) as unwrapped_model:
+            with torch.inference_mode():
+                prompt_completion_ids = unwrapped_model.generate(
+                    **prompt_inputs,
+                    generation_config=generation_config,
+                )
+            self._clear_generate_cache(unwrapped_model)
+        prompt_length = prompt_ids.size(1)
+        completion_ids = prompt_completion_ids[:, prompt_length:]
+        texts = self.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
+        del prompt_inputs, prompt_completion_ids, completion_ids
+        return texts
+
+    def evaluate(self, eval_dataset=None, ignore_keys=None, metric_key_prefix="eval"):
+        """Greedy click-acc on the eval set (point inside GT bbox), matching eval_text_click_acc.py."""
+        eval_dataset = eval_dataset if eval_dataset is not None else self.eval_dataset
+        if eval_dataset is None:
+            return {}
+
+        dataloader = self.get_eval_dataloader(eval_dataset)
+        model = self.model
+        was_training = model.training
+        model.eval()
+
+        eval_gen_config = GenerationConfig(
+            max_new_tokens=self.max_completion_length,
+            do_sample=False,
+            temperature=1.0,
+            top_p=None,
+            top_k=None,
+            pad_token_id=self.generation_config.pad_token_id,
+            eos_token_id=self.eos_token_ids,
+            use_cache=True,
+            output_attentions=False,
+            output_hidden_states=False,
+            disable_compile=True,
+        )
+
+        # gather_for_metrics must be called *per batch* while the dataloader is
+        # still active. Accelerate even_batches recycles the first samples so
+        # every rank has the same number of steps (800 % (6*8) = 16 extras →
+        # 816). The remainder trim only runs on the last batch; calling gather
+        # once after the loop sees a closed dataloader and keeps the duplicates.
+        gathered_hits, gathered_parsed, gathered_fmt = [], [], []
+        device = self.accelerator.device
+
+        def _to_t(xs):
+            return torch.tensor(xs, device=device, dtype=torch.float32)
+
+        with torch.inference_mode():
+            for inputs in dataloader:
+                completions = self._generate_eval_completions(inputs, model, eval_gen_config)
+                hits_b, parsed_b, fmt_b = [], [], []
+                for content, ex in zip(completions, inputs):
+                    xy = self._eval_parse_xy(content)
+                    sol = ex.get("solution") if isinstance(ex, dict) else None
+                    parsed = xy is not None
+                    hit = parsed and self._eval_point_in_bbox(xy, sol)
+                    fmt = self._EVAL_FORMAT_RE.fullmatch((content or "").strip()) is not None
+                    hits_b.append(1.0 if hit else 0.0)
+                    parsed_b.append(1.0 if parsed else 0.0)
+                    fmt_b.append(1.0 if fmt else 0.0)
+                gathered_hits.append(self.accelerator.gather_for_metrics(_to_t(hits_b)).detach().cpu())
+                gathered_parsed.append(self.accelerator.gather_for_metrics(_to_t(parsed_b)).detach().cpu())
+                gathered_fmt.append(self.accelerator.gather_for_metrics(_to_t(fmt_b)).detach().cpu())
+
+        hits = torch.cat(gathered_hits) if gathered_hits else torch.zeros(0)
+        parsed = torch.cat(gathered_parsed) if gathered_parsed else torch.zeros(0)
+        fmt = torch.cat(gathered_fmt) if gathered_fmt else torch.zeros(0)
+        n = int(hits.numel())
+        n_hit = int(hits.sum().item()) if n else 0
+        n_parsed = int(parsed.sum().item()) if n else 0
+        n_fmt = int(fmt.sum().item()) if n else 0
+        acc = (n_hit / n) if n else 0.0
+        metrics = {
+            f"{metric_key_prefix}_click_acc": acc,
+            f"{metric_key_prefix}_parsed_ratio": (n_parsed / n) if n else 0.0,
+            f"{metric_key_prefix}_format_acc": (n_fmt / n) if n else 0.0,
+            f"{metric_key_prefix}_n_samples": float(n),
+            f"{metric_key_prefix}_n_hit": float(n_hit),
+        }
+        if self.accelerator.is_main_process:
+            n_expected = len(eval_dataset)
+            print(
+                f"[eval step={self.state.global_step}] click_acc={acc:.4f}  "
+                f"({n_hit}/{n})  parsed={n_parsed}  format={n_fmt}"
+                + (f"  expected={n_expected}" if n != n_expected else ""),
+                flush=True,
+            )
+        # Bypass GRPOTrainer.log so eval does not mix/clear training _metrics.
+        Trainer.log(self, metrics)
+        self.control = self.callback_handler.on_evaluate(self.args, self.state, self.control, metrics)
+        if was_training:
+            model.train()
+        self._release_cuda(empty_cache=True)
+        return metrics
 
     def create_model_card(
         self,
@@ -969,10 +1321,6 @@ class Qwen2VLGRPOTrainer(Trainer):
         )
 
     def _get_eval_sampler(self, eval_dataset) -> Sampler:
-        """Returns a sampler for evaluation."""
-        return RepeatRandomSampler(
-            data_source=eval_dataset,
-            mini_repeat_count=self.num_generations,
-            seed=self.args.seed,
-        )
+        """Sequential eval; Accelerate shards across ranks when world_size > 1."""
+        return super()._get_eval_sampler(eval_dataset)
 
