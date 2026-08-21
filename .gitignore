@@ -43,3 +43,8 @@ env/
 .vscode/
 .idea/
 .DS_Store
+
+# RL tap-grounding 测试数据（数据文件不入库，流水线见 /nfs/wyx/data_pipeline）
+rl_tap_data_test/
+# yyp 实验工作区（datas/outputs）
+scripts/
