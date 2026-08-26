@@ -64,3 +64,29 @@ SFT 起点 rollout×RL reward 复现验证：reward 0.604/point 0.504/format 0.1
 - `run_scripts/run_gemma4_point_rl_lora_bs768-yyp*.sh` ×4 — bs768 系列启动脚本
 - `data_config/mobile_gemma4_point_bbox_800-test-0817.yaml` — 训练中评测集配置
 - 数据/工作区目录（rl_tap_data_test/、scripts/）不入库
+
+## 7. lcx Tap-grounding RL 改造（2026-08-26 push）
+
+任务：对 lcx SFT 后的 Gemma4-12B（starbucks-v2-gui-lora-wrong/checkpoint-264-merged）做 Tap-only grounding RL，数据与 lcx SFT（0814/{train,val}_dataset_wrong.jsonl）逐字对齐，仅叠加 target_bbox 标注。
+
+### grpo_rec.py
+- **lcx 多轮数据分支**（`"messages" in example and "action_name" in example` 触发）：掐 gold assistant、历史轮剥 think（对齐 swift `_remove_history_thinking`）、`<image>` 字符串转 image blocks、`solution=target_bbox`、`rate=1.0`；缺标注/缺图样本随机重抽样（旧混合数据的兼容路径；最终版数据已 annotated-only，此路径不再触发）
+- **format_reward 修复**：fullmatch → 允许自由推理前缀 + answer 块与 eval STRICT_RE 字节级一致且必须收尾（lcx 输出契约是 `推理.<answer>do(name="Tap"...)`）
+- `_attach_target_bbox_from_parquet` 放宽：混合数据部分缺标注时 warning+加载期重抽样（仅全无标注才 fatal）
+
+### trainer/grpo_trainer.py
+- **CHAT_TEMPLATE_FILE 环境变量** pin chat_template（=lcx SFT 部署同源 jinja，md5 一致）
+- **ROLLOUT_ECHO=1** 逐条打印 rollout（step/rank/episode#step/gt/reward/completion 前 110 字符）
+- 多图感知加载 `_load_img_group`（train/eval 两处），processor 传 images 列表
+- **eval_format_acc 同步修复**：与 format_reward 同语义（训练中评测在 lcx 推理前缀格式下不再恒 0）
+
+### 新增脚本/配置
+- `run_scripts/run_gemma4_rl_tap_lcx0731.sh` — 3 卡(GPU4,5,6) 正式训练：G=8、per_device 8×grad_accum 6（18 prompts/step）、4ep=460 步、lr 1e-5、temp 1.0+top_p 0.95、reward `format point_new2`、monitor `hit distance`、swanlab 实验 rl-tap-lcx0731-3gpu
+- `data_config/rl_tap_lcx0731.yaml` / `rl_tap_lcx0731_val.yaml` — 旧版混合数据（有运行时重抽样缺陷，仅留档）
+- `data_config/rl_tap_0825.yaml` — **最终版**：annotated-only（train 2804/val 693，零重抽样），配 `--image_root` 合并图根
+- `RL_TAP训练诊断_README.md` — 完整诊断：旧数据三重危害（分布漂移/eval 考卷不固定/~34% 伪 GRPO 组）、学得慢定量归因、改进实验矩阵
+- `.gitignore` 增补 rl_tap_data_0825/、rl_img_root/；bs768 脚本加 Cursor debug attach 说明（小改）
+
+### 数据流水线（脚本在 /data/wyx/data_pipeline，数据不入库）
+- `build_rl_tap_data.py`：lcx SFT 底数据逐字复制 + 三批标注并集（0821b ∪ 0825-17runs ∪ 1637sup）叠加 bbox；3497/3497 全落地、逐字对齐 0 失配；产出 `rl_tap_data_0825/{train,val}_rl_tap_annotated.jsonl`
+- 运行结论见仓库外文档：项目交接记忆.md、缺失清单.md

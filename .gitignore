@@ -44,7 +44,13 @@ env/
 .idea/
 .DS_Store
 
+# Local debugpy install for Cursor attach (do not pip install into shared GUI-G1 env)
+.debugpy/
+
 # RL tap-grounding 测试数据（数据文件不入库，流水线见 /nfs/wyx/data_pipeline）
 rl_tap_data_test/
 # yyp 实验工作区（datas/outputs）
 scripts/
+rl_tap_data/
+rl_tap_data_0825/
+rl_img_root/

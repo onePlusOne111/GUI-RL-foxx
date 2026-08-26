@@ -12,16 +12,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# import debugpy
-# try:
-#     # 5678 is the default attach port in the VS Code debug configurations. Unless a host and port are specified, host defaults to 127.0.0.1
-#     debugpy.listen(("localhost", 9501))
-#     print("Waiting for debugger attach")
-#     debugpy.wait_for_client()
-# except Exception as e:
-#     pass
-
 import os
+import sys
+
+
+def _maybe_wait_for_cursor_debugger():
+    """Pause rank0 so Cursor can attach. Only when CURSOR_DEBUG=1.
+
+    Launch (F5) does not need this — Cursor injects debugpy itself.
+    Attach: start the train script with CURSOR_DEBUG=1, then run
+    "Attach: GRPO rank0" in the Debug panel.
+    """
+    if os.environ.get("CURSOR_DEBUG", "").strip().lower() not in {"1", "true", "yes"}:
+        return
+    if os.environ.get("LOCAL_RANK", "0") not in {"0", ""}:
+        return
+    extra = os.environ.get("CURSOR_DEBUGPY_PATH", "/nfs/wyx/GUI-G1-main/.debugpy")
+    if extra and extra not in sys.path:
+        sys.path.insert(0, extra)
+    import debugpy
+
+    host = os.environ.get("CURSOR_DEBUG_HOST", "127.0.0.1")
+    port = int(os.environ.get("CURSOR_DEBUG_PORT", "5678"))
+    print(f"[cursor-debug] rank0 listening on {host}:{port}; attach from Cursor now", flush=True)
+    debugpy.listen((host, port))
+    debugpy.wait_for_client()
+    print("[cursor-debug] debugger attached", flush=True)
+
+
+_maybe_wait_for_cursor_debugger()
+
 import re
 import ast
 import json
@@ -341,6 +361,12 @@ def _attach_target_bbox_from_parquet(records: list, parquet_path: str) -> None:
     if not need:
         return
     if not parquet_path or not os.path.isfile(parquet_path):
+        # Mixed datasets (e.g. partially annotated lcx data) may legitimately lack targets on
+        # some rows; the loader branches resample those. Only a fully unannotated dataset is fatal.
+        if any("target_bbox" in r for r in records):
+            print(f"Warning: {len(need)}/{len(records)} samples lack target_bbox and no parquet given; "
+                  f"they will be resampled at load time.")
+            return
         raise FileNotFoundError(
             f"{len(need)} samples lack target_bbox and parquet is missing: {parquet_path}"
         )
@@ -463,6 +489,61 @@ class LazySupervisedDataset(Dataset):
 
         example = self.list_data_dict[i]
         image_root = self.script_args.image_root
+
+        # --- lcx multi-turn 3-screenshot Tap-grounding data (0731 text protocol) ---
+        # Trigger: multi-turn messages (history) + target_bbox. Aligns with SFT inference:
+        # history assistant think stripped (swift `_remove_history_thinking`), `<image>`
+        # string placeholders converted to image content blocks, gold assistant dropped.
+        if "messages" in example and "action_name" in example:
+            while True:
+                ok = ("messages" in example and "action_name" in example
+                      and "target_bbox" in example
+                      and "images" in example
+                      and all(os.path.exists(os.path.join(image_root, p_)) for p_ in example["images"]))
+                if ok:
+                    break
+                if self.strict_images and "target_bbox" in example:
+                    raise FileNotFoundError(str(example.get("images")))
+                new_index = random.randint(0, len(self.list_data_dict) - 1)
+                example = self.list_data_dict[new_index]
+                if not ("messages" in example and "action_name" in example):
+                    continue  # resampled a non-lcx sample; keep looking
+
+            img_paths = [os.path.join(image_root, p_) for p_ in example["images"]]
+            imgs = [Image.open(p_).convert("RGB") for p_ in img_paths]
+
+            prompt = []
+            n_placeholders = 0
+            for m in example["messages"][:-1]:  # drop the final gold assistant
+                role, c = m.get("role"), m.get("content", "")
+                if role == "assistant" and isinstance(c, str):
+                    c = c.split("</think>")[-1].strip()  # strip history think (inference convention)
+                if role == "user" and isinstance(c, str) and "<image>" in c:
+                    blocks = []
+                    for k, part in enumerate(c.split("<image>")):
+                        if k > 0:
+                            blocks.append({"type": "image"})
+                            n_placeholders += 1
+                        if part:
+                            blocks.append({"type": "text", "text": part})
+                    c = blocks
+                prompt.append({"role": role, "content": c})
+            if n_placeholders != len(imgs):
+                if n_placeholders < len(imgs):
+                    imgs = imgs[:n_placeholders]
+                    img_paths = img_paths[:n_placeholders]
+                else:
+                    print(f"Warning: {n_placeholders} image placeholders but only {len(imgs)} images for {example.get('id')}")
+            return {
+                "images": imgs,
+                "image_paths": img_paths,
+                "image_path": img_paths[-1],
+                "episode_id": example.get("episode_id"),
+                "step_id": example.get("step_id"),
+                "solution": example["target_bbox"],
+                "rate": 1.0,
+                "prompt": prompt,
+            }
 
         # --- New format: MolmoPoint-GUISyn gemma4 point data ---
         # Each sample has `messages` (system/user/assistant), `images` (rel path),
@@ -683,12 +764,19 @@ _GROUND_EPS = 1e-8
 
 
 def format_reward(completions, **kwargs):
-    """0.1 if the completion matches the strict eval format, else 0.0."""
+    """0.1 if the completion ends with a strictly formatted answer block.
+
+    SFT-aligned completions are `reasoning.<answer>do(...)</answer>` — free
+    reasoning before the answer is allowed, but the answer block itself must
+    match the strict eval format and close the completion (nothing after it
+    except whitespace).
+    """
     contents = [completion[0]["content"] for completion in completions]
     rewards = []
     for content in contents:
-        match = _ANSWER_FORMAT_RE.fullmatch(content.strip())
-        rewards.append(0.1 if match is not None else 0.0)
+        match = _ANSWER_FORMAT_RE.search(content)
+        ok = match is not None and content[match.end():].strip() == ""
+        rewards.append(0.1 if ok else 0.0)
     return rewards
 
 

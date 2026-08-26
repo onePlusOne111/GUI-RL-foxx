@@ -360,6 +360,13 @@ class Qwen2VLGRPOTrainer(Trainer):
                 processing_class = AutoTokenizer.from_pretrained(model.config._name_or_path, padding_side="left")
                 pad_token_id = processing_class.pad_token_id
 
+        # Pin the chat template to an explicit file (e.g. the SFT base model's jinja) so the
+        # RL rendering stays byte-identical to SFT inference regardless of checkpoint packaging.
+        _ct_file = os.environ.get("CHAT_TEMPLATE_FILE")
+        if _ct_file and os.path.exists(_ct_file) and hasattr(processing_class, "chat_template"):
+            processing_class.chat_template = open(_ct_file, encoding="utf-8").read()
+            print(f"[chat_template] pinned to {_ct_file}")
+
         # Reward functions
         if not isinstance(reward_funcs, list):
             reward_funcs = [reward_funcs]
@@ -708,6 +715,7 @@ class Qwen2VLGRPOTrainer(Trainer):
         ]
         step = self.state.global_step
         rank = self.accelerator.process_index
+        echo = os.environ.get("ROLLOUT_ECHO", "1") != "0"
         with open(path, "a", encoding="utf-8") as f:
             for i, completion in enumerate(completions):
                 ex = inputs[i] if i < len(inputs) else {}
@@ -738,6 +746,16 @@ class Qwen2VLGRPOTrainer(Trainer):
                         for j in range(len(monitor_names))
                     }
                 f.write(_json.dumps(rec, ensure_ascii=False) + "\n")
+                if echo:
+                    _ep = ex.get("episode_id", "")
+                    _st = ex.get("step_id", "")
+                    _rw = " ".join(f"{k}={v:.3f}" for k, v in rec["rewards"].items())
+                    _mon = ""
+                    if rec.get("monitors"):
+                        _mon = " | mon " + " ".join(f"{k}={v:.3f}" for k, v in rec["monitors"].items())
+                    print(f"[rollout] s{step} r{rank} {_ep}#{_st} gt={ex.get('solution')} "
+                          f"| {_rw}{_mon} | tot={rec['reward_total']:.3f} | {comp_text[:110]!r}",
+                          flush=True)
 
     def _generate_and_score_completions(self, inputs: dict[str, Union[torch.Tensor, Any]], model) -> dict[str, Union[torch.Tensor, Any]]:
         device = self.accelerator.device
@@ -751,32 +769,33 @@ class Qwen2VLGRPOTrainer(Trainer):
             for example in inputs
         ]
         # Handle both pre-loaded images and image paths
-        images = []
-        for x in inputs:
-            if "image" in x:
-                img = x["image"]
+        def _load_img_group(x):
+            # Per-sample image group: list (multi-image lcx data) or single (MolmoPoint).
+            if "images" in x and isinstance(x["images"], (list, tuple)):
+                grp = list(x["images"])
+            elif "image" in x:
+                grp = [x["image"]]
             else:
-                img = PIL.Image.open(x["image_path"])
+                grp = [PIL.Image.open(x["image_path"])]
+            out = []
+            for img in grp:
+                w, h = img.size
+                if w < 28 or h < 28:
+                    if w < h:
+                        new_w, new_h = 28, int(h * (28 / w))
+                    else:
+                        new_w, new_h = int(w * (28 / h)), 28
+                    img = img.resize((new_w, new_h), PIL.Image.Resampling.LANCZOS)
+                out.append(img)
+            return out
 
-            # Ensure minimum dimensions of 28 pixels
-            w, h = img.size
-            if w < 28 or h < 28:
-                # Calculate new dimensions maintaining aspect ratio
-                if w < h:
-                    new_w = 28
-                    new_h = int(h * (28/w))
-                else:
-                    new_h = 28
-                    new_w = int(w * (28/h))
-                img = img.resize((new_w, new_h), PIL.Image.Resampling.LANCZOS)
-            
-            images.append(img)
+        images = [_load_img_group(x) for x in inputs]
 
         prompt_inputs = self.processing_class(
             text=prompts_text,
             # One image group per prompt: a flat list is read as a single sample by processors
             # that validate the image/text batch sizes (e.g. Gemma 4).
-            images=[[image] for image in images],
+            images=images,
             return_tensors="pt",
             padding=True,
             padding_side="left",
@@ -917,8 +936,14 @@ class Qwen2VLGRPOTrainer(Trainer):
         mean_grouped_rewards = mean_grouped_rewards.repeat_interleave(self.num_generations, dim=0)
         std_grouped_rewards = std_grouped_rewards.repeat_interleave(self.num_generations, dim=0)
         ## Fix
-        advantages = (rewards - mean_grouped_rewards)
+        advantages = rewards - mean_grouped_rewards
         # advantages = (rewards - mean_grouped_rewards) / (std_grouped_rewards + 1e-4)
+        # Optional std normalization (GRPO-standard). Off by default to keep the
+        # original GUI-G1/v4 loss semantics; enable with GRPO_ADV_STD_NORM=1.
+        # Amplifies the within-box precision signal of all-hit groups (their raw
+        # group std is ~0.02, which yields near-zero advantages unnormalized).
+        if os.environ.get("GRPO_ADV_STD_NORM") == "1":
+            advantages = advantages / (std_grouped_rewards + 1e-4)
 
         # Get only the local slice of advantages
         process_slice = slice(
@@ -1114,24 +1139,31 @@ class Qwen2VLGRPOTrainer(Trainer):
             maybe_apply_chat_template(example, self.processing_class, enable_thinking=False)["prompt"]
             for example in inputs
         ]
-        images = []
-        for x in inputs:
-            if "image" in x:
-                img = x["image"]
+        def _load_img_group(x):
+            # Per-sample image group: list (multi-image lcx data) or single (MolmoPoint).
+            if "images" in x and isinstance(x["images"], (list, tuple)):
+                grp = list(x["images"])
+            elif "image" in x:
+                grp = [x["image"]]
             else:
-                img = PIL.Image.open(x["image_path"])
-            w, h = img.size
-            if w < 28 or h < 28:
-                if w < h:
-                    new_w, new_h = 28, int(h * (28 / w))
-                else:
-                    new_h, new_w = 28, int(w * (28 / h))
-                img = img.resize((new_w, new_h), PIL.Image.Resampling.LANCZOS)
-            images.append(img)
+                grp = [PIL.Image.open(x["image_path"])]
+            out = []
+            for img in grp:
+                w, h = img.size
+                if w < 28 or h < 28:
+                    if w < h:
+                        new_w, new_h = 28, int(h * (28 / w))
+                    else:
+                        new_w, new_h = int(w * (28 / h)), 28
+                    img = img.resize((new_w, new_h), PIL.Image.Resampling.LANCZOS)
+                out.append(img)
+            return out
+
+        images = [_load_img_group(x) for x in inputs]
 
         prompt_inputs = self.processing_class(
             text=prompts_text,
-            images=[[image] for image in images],
+            images=images,
             return_tensors="pt",
             padding=True,
             padding_side="left",
@@ -1207,7 +1239,12 @@ class Qwen2VLGRPOTrainer(Trainer):
                     sol = ex.get("solution") if isinstance(ex, dict) else None
                     parsed = xy is not None
                     hit = parsed and self._eval_point_in_bbox(xy, sol)
-                    fmt = self._EVAL_FORMAT_RE.fullmatch((content or "").strip()) is not None
+                    # Same contract as format_reward: free reasoning before the
+                    # answer is allowed, but the answer block must match the
+                    # strict format and close the completion.
+                    _c = content or ""
+                    _m = self._EVAL_FORMAT_RE.search(_c)
+                    fmt = _m is not None and _c[_m.end():].strip() == ""
                     hits_b.append(1.0 if hit else 0.0)
                     parsed_b.append(1.0 if parsed else 0.0)
                     fmt_b.append(1.0 if fmt else 0.0)

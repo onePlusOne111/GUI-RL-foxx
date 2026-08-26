@@ -1,5 +1,8 @@
 #!/bin/bash
 set -euo pipefail
+# Cursor Debug (attach rank0 only):
+#   CUDA_VISIBLE_DEVICES=2 CURSOR_DEBUG=1 MASTER_PORT=12355 bash "$0"
+# then F5 → "Attach: GRPO rank0" in launch.json
 # Use GUI-G1 env directly (avoid conda activate's set -u + NVCC_PREPEND_FLAGS conflict)
 export CUDA_HOME=/nfs/miniconda3/envs/GUI-G1
 export PATH=/nfs/miniconda3/envs/GUI-G1/bin:$PATH
@@ -22,6 +25,8 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 trap '' HUP
 # point import at the wyx copy of the code (do not touch the shared env editable install)
 export PYTHONPATH="/nfs/wyx/GUI-G1-main/src/open-r1-multimodal/src${PYTHONPATH:+:$PYTHONPATH}"
+# Local debugpy for Cursor attach (not installed into the shared GUI-G1 env)
+export CURSOR_DEBUGPY_PATH="${CURSOR_DEBUGPY_PATH:-/nfs/wyx/GUI-G1-main/.debugpy}"
 
 EVAL_STEPS="${EVAL_STEPS:-30}"
 EVAL_BATCH_SIZE="${EVAL_BATCH_SIZE:-20}"

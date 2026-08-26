@@ -1,0 +1,6 @@
+# 最终版 RL Tap 数据：lcx SFT(0814 wrong) 逐字对齐 + 三批标注并集(0821b ∪ 0825-17runs ∪ 1637sup)
+# 仅含带 bbox 的 Tap 步（无标注记录已移出，加载时零重抽样）
+# 训练时须配 --image_root /nfs/wyx/rl_img_root
+datasets:
+  - json_path: /nfs/wyx/GUI-G1-main/rl_tap_data_0825/train_rl_tap_annotated.jsonl
+    sampling_strategy: all
